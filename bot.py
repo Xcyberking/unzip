@@ -1,12 +1,12 @@
 """
-Advanced Telegram File Unzip Bot — single-file build.
-Runtime: Python 3.12 | Pyrofork | aiosqlite | Render Background Worker
+Advanced Telegram File Unzip Bot — Full Production Single-File Build
+Fixes: Dummy HTTP port binding for Render + Full Interactive UI + SQLite persistence.
 """
 import asyncio
-import gzip
 import bz2
-import lzma
+import gzip
 import logging
+import lzma
 import os
 import re
 import secrets
@@ -20,28 +20,36 @@ from pathlib import Path
 
 import aiosqlite
 import psutil
+from aiohttp import web
 from dotenv import load_dotenv
 from humanize import naturalsize
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 # --------------------------------------------------------------------------- #
-# CONFIG
+# CONFIGURATION
 # --------------------------------------------------------------------------- #
 
 load_dotenv()
 
-def _int(key, default):
+
+def _int(key: str, default: int) -> int:
     try:
         return int(os.getenv(key, default))
     except (TypeError, ValueError):
         return int(default)
 
+
 API_ID = _int("API_ID", 0)
-API_HASH = os.getenv("API_HASH", "")
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+API_HASH = os.getenv("API_HASH", "").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMINS = [int(x) for x in os.getenv("ADMINS", "").split(",") if x.strip().isdigit()]
 
 DATABASE_PATH = os.getenv("DATABASE_PATH", "/var/data/unzip_bot.db")
@@ -60,17 +68,16 @@ FREE_DAILY_LIMIT = _int("FREE_DAILY_LIMIT", 1)
 PREMIUM_DAILY_LIMIT = _int("PREMIUM_DAILY_LIMIT", 15)
 ULTRA_DAILY_LIMIT = _int("ULTRA_DAILY_LIMIT", 50)
 
-LOGS_CHANNEL = os.getenv("LOGS_CHANNEL", "")
-UPI_ID = os.getenv("UPI_ID", "")
-ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "")
-
+LOGS_CHANNEL = os.getenv("LOGS_CHANNEL", "").strip()
+UPI_ID = os.getenv("UPI_ID", "yourname@upi").strip()
+ADMIN_CONTACT = os.getenv("ADMIN_CONTACT", "@admin").strip()
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Kolkata")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
 PLAN_LIMITS = {
-    "free":    {"daily": FREE_DAILY_LIMIT,    "max_gb": 1},
+    "free": {"daily": FREE_DAILY_LIMIT, "max_gb": 1},
     "premium": {"daily": PREMIUM_DAILY_LIMIT, "max_gb": 2},
-    "ultra":   {"daily": ULTRA_DAILY_LIMIT,   "max_gb": 2},
+    "ultra": {"daily": ULTRA_DAILY_LIMIT, "max_gb": 2},
 }
 
 logging.basicConfig(
@@ -79,20 +86,27 @@ logging.basicConfig(
 )
 log = logging.getLogger("bot")
 
+
 def ensure_dirs():
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     EXTRACT_DIR.mkdir(parents=True, exist_ok=True)
     Path(DATABASE_PATH).parent.mkdir(parents=True, exist_ok=True)
 
+
 def validate_config():
-    missing = [k for k, v in {
-        "API_ID": API_ID, "API_HASH": API_HASH, "BOT_TOKEN": BOT_TOKEN,
-    }.items() if not v]
+    missing = [
+        k for k, v in {
+            "API_ID": API_ID,
+            "API_HASH": API_HASH,
+            "BOT_TOKEN": BOT_TOKEN,
+        }.items() if not v
+    ]
     if missing:
         raise RuntimeError(f"Missing required env vars: {', '.join(missing)}")
 
+
 # --------------------------------------------------------------------------- #
-# DATABASE
+# DATABASE (SQLite + WAL)
 # --------------------------------------------------------------------------- #
 
 SCHEMA = """
@@ -152,6 +166,7 @@ CREATE TABLE IF NOT EXISTS bot_config (
 CREATE TABLE IF NOT EXISTS ongoing_processes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER,
+    filename TEXT,
     status TEXT,
     started_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
@@ -168,6 +183,7 @@ CREATE TABLE IF NOT EXISTS payment_requests (
 );
 """
 
+
 async def init_db():
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute("PRAGMA journal_mode=WAL")
@@ -175,6 +191,7 @@ async def init_db():
         await db.execute("PRAGMA busy_timeout=5000")
         await db.executescript(SCHEMA)
         await db.commit()
+
 
 async def get_conn():
     db = await aiosqlite.connect(DATABASE_PATH)
@@ -184,7 +201,8 @@ async def get_conn():
     db.row_factory = aiosqlite.Row
     return db
 
-async def ensure_user(user_id, username, first_name):
+
+async def ensure_user(user_id: int, username: str | None, first_name: str | None):
     db = await get_conn()
     try:
         await db.execute(
@@ -192,7 +210,8 @@ async def ensure_user(user_id, username, first_name):
             (user_id, username, first_name),
         )
         await db.execute(
-            "INSERT OR IGNORE INTO user_settings(user_id) VALUES (?)", (user_id,)
+            "INSERT OR IGNORE INTO user_settings(user_id) VALUES (?)",
+            (user_id,),
         )
         await db.execute(
             "INSERT OR IGNORE INTO subscriptions(user_id, plan) VALUES (?, 'free')",
@@ -202,7 +221,8 @@ async def ensure_user(user_id, username, first_name):
     finally:
         await db.close()
 
-async def get_user_plan(user_id):
+
+async def get_user_plan(user_id: int) -> str:
     db = await get_conn()
     try:
         cur = await db.execute(
@@ -214,19 +234,23 @@ async def get_user_plan(user_id):
         plan = row["plan"]
         expires = row["expires_at"]
         if plan != "free" and expires:
-            dt = datetime.fromisoformat(expires)
-            if dt < datetime.now(timezone.utc):
-                await db.execute(
-                    "UPDATE subscriptions SET plan='free', expires_at=NULL WHERE user_id=?",
-                    (user_id,),
-                )
-                await db.commit()
-                return "free"
+            try:
+                dt = datetime.fromisoformat(expires)
+                if dt < datetime.now(timezone.utc):
+                    await db.execute(
+                        "UPDATE subscriptions SET plan='free', expires_at=NULL WHERE user_id=?",
+                        (user_id,),
+                    )
+                    await db.commit()
+                    return "free"
+            except ValueError:
+                pass
         return plan
     finally:
         await db.close()
 
-async def today_count(user_id):
+
+async def today_count(user_id: int) -> int:
     db = await get_conn()
     try:
         cur = await db.execute(
@@ -239,7 +263,8 @@ async def today_count(user_id):
     finally:
         await db.close()
 
-async def log_download(user_id, filename, size, status):
+
+async def log_download(user_id: int, filename: str, size: int, status: str):
     db = await get_conn()
     try:
         await db.execute(
@@ -250,7 +275,8 @@ async def log_download(user_id, filename, size, status):
     finally:
         await db.close()
 
-async def is_banned(user_id):
+
+async def is_banned(user_id: int) -> bool:
     db = await get_conn()
     try:
         cur = await db.execute("SELECT is_banned FROM users WHERE user_id=?", (user_id,))
@@ -259,12 +285,24 @@ async def is_banned(user_id):
     finally:
         await db.close()
 
+
+async def get_user_settings(user_id: int) -> dict:
+    db = await get_conn()
+    try:
+        cur = await db.execute("SELECT * FROM user_settings WHERE user_id=?", (user_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else {"upload_type": "document", "caption": ""}
+    finally:
+        await db.close()
+
+
 # --------------------------------------------------------------------------- #
-# EXTRACTORS
+# EXTRACTORS (ZIP, RAR, 7Z, TAR, GZ, BZ2, XZ)
 # --------------------------------------------------------------------------- #
 
 class ExtractError(Exception):
     pass
+
 
 SINGLE_EXTS = (
     ".zip", ".rar", ".7z", ".tar",
@@ -273,7 +311,8 @@ SINGLE_EXTS = (
 )
 MULTIPART_RE = re.compile(r"\.(?:part\d+\.rar|7z\.\d{3}|zip\.\d{3}|rar\.\d{3})$", re.IGNORECASE)
 
-def is_archive(name: str) -> bool:
+
+def is_archive(name: str | None) -> bool:
     if not name:
         return False
     n = name.lower()
@@ -281,8 +320,10 @@ def is_archive(name: str) -> bool:
         return True
     return any(n.endswith(ext) for ext in SINGLE_EXTS)
 
+
 def natural_key(s: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
 
 def safe_join(base: Path, target: str) -> Path:
     base_res = base.resolve()
@@ -292,10 +333,12 @@ def safe_join(base: Path, target: str) -> Path:
         raise ExtractError(f"Path traversal blocked: {target}")
     return p
 
+
 def check_archive_limits(path: Path):
     size_gb = path.stat().st_size / (1024 ** 3)
     if size_gb > MAX_ARCHIVE_SIZE_GB:
         raise ExtractError(f"Archive too large: {size_gb:.2f} GB (max {MAX_ARCHIVE_SIZE_GB} GB)")
+
 
 def _check_file_limits(file_count: int, total_size: int):
     if file_count > MAX_FILES_PER_ARCHIVE:
@@ -304,7 +347,8 @@ def _check_file_limits(file_count: int, total_size: int):
     if total_size > max_bytes:
         raise ExtractError(f"Extracted size exceeds {MAX_EXTRACTED_SIZE_GB} GB limit")
 
-def _extract_zip(src: Path, dst: Path, password=None):
+
+def _extract_zip(src: Path, dst: Path, password: str | None = None):
     try:
         with zipfile.ZipFile(src) as zf:
             infos = zf.infolist()
@@ -326,6 +370,7 @@ def _extract_zip(src: Path, dst: Path, password=None):
     except zipfile.BadZipFile:
         raise ExtractError("Corrupted ZIP archive")
 
+
 def _extract_tar(src: Path, dst: Path):
     try:
         with tarfile.open(src, "r:*") as tf:
@@ -346,7 +391,8 @@ def _extract_tar(src: Path, dst: Path):
     except tarfile.TarError:
         raise ExtractError("Corrupted TAR archive")
 
-def _extract_rar(src: Path, dst: Path, password=None):
+
+def _extract_rar(src: Path, dst: Path, password: str | None = None):
     if shutil.which("unrar"):
         cmd = ["unrar", "x", "-o+"]
         cmd.append(f"-p{password}" if password else "-p-")
@@ -357,6 +403,16 @@ def _extract_rar(src: Path, dst: Path, password=None):
             if "password" in out or "encrypted" in out:
                 raise ExtractError("Wrong password or password required")
             raise ExtractError(f"RAR extraction failed: {r.stderr.strip()[:200]}")
+        return
+    if shutil.which("7z"):
+        cmd = ["7z", "x", "-y", f"-o{dst}", str(src)]
+        cmd.insert(3, f"-p{password}" if password else "-p")
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            out = (r.stderr + r.stdout).lower()
+            if "password" in out or "encrypted" in out:
+                raise ExtractError("Wrong password or password required")
+            raise ExtractError(f"RAR/7z extraction failed: {r.stderr.strip()[:200]}")
         return
     try:
         import rarfile
@@ -370,7 +426,8 @@ def _extract_rar(src: Path, dst: Path, password=None):
             raise ExtractError("Wrong password or password required")
         raise ExtractError(f"RAR extraction failed: {e}")
 
-def _extract_7z(src: Path, dst: Path, password=None):
+
+def _extract_7z(src: Path, dst: Path, password: str | None = None):
     if shutil.which("7z"):
         cmd = ["7z", "x", "-y", f"-o{dst}", str(src)]
         cmd.insert(3, f"-p{password}" if password else "-p")
@@ -391,12 +448,14 @@ def _extract_7z(src: Path, dst: Path, password=None):
             raise ExtractError("Wrong password or password required")
         raise ExtractError(f"7z extraction failed: {e}")
 
+
 def _extract_gz(src: Path, dst: Path):
     out_name = src.name[:-3] if src.name.lower().endswith(".gz") else src.stem
     out = dst / out_name
     out.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(src, "rb") as f, open(out, "wb") as o:
         shutil.copyfileobj(f, o)
+
 
 def _extract_bz2(src: Path, dst: Path):
     out_name = src.name[:-4] if src.name.lower().endswith(".bz2") else src.stem
@@ -405,12 +464,14 @@ def _extract_bz2(src: Path, dst: Path):
     with bz2.open(src, "rb") as f, open(out, "wb") as o:
         shutil.copyfileobj(f, o)
 
+
 def _extract_xz(src: Path, dst: Path):
     out_name = src.name[:-3] if src.name.lower().endswith(".xz") else src.stem
     out = dst / out_name
     out.parent.mkdir(parents=True, exist_ok=True)
     with lzma.open(src, "rb") as f, open(out, "wb") as o:
         shutil.copyfileobj(f, o)
+
 
 def extract_archive(src: Path, dst: Path, password: str | None = None) -> list[Path]:
     src = Path(src)
@@ -440,6 +501,7 @@ def extract_archive(src: Path, dst: Path, password: str | None = None) -> list[P
     files.sort(key=lambda p: natural_key(str(p.relative_to(dst))))
     return files
 
+
 # --------------------------------------------------------------------------- #
 # UTILS
 # --------------------------------------------------------------------------- #
@@ -447,6 +509,7 @@ def extract_archive(src: Path, dst: Path, password: str | None = None) -> list[P
 def check_disk_space(path: Path, required_bytes: int) -> bool:
     _, _, free = shutil.disk_usage(path)
     return free >= required_bytes
+
 
 def cleanup_old_files():
     cutoff = time.time() - TEMP_FILE_RETENTION_HOURS * 3600
@@ -463,42 +526,78 @@ def cleanup_old_files():
             except Exception:
                 pass
 
+
 def format_plan(plan: str) -> str:
     return {"free": "FREE", "premium": "PREMIUM", "ultra": "ULTRA PREMIUM"}.get(plan, plan.upper())
+
 
 def get_limits(plan: str) -> dict:
     return PLAN_LIMITS.get(plan, PLAN_LIMITS["free"])
 
+
 # --------------------------------------------------------------------------- #
-# KEYBOARDS
+# KEYBOARDS (Matches Screenshot + Settings)
 # --------------------------------------------------------------------------- #
+
+def archive_options_kb(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🚀 Extract All", callback_data=f"act:all:{token}"),
+            InlineKeyboardButton("📁 Browse Files", callback_data=f"act:browse:{token}"),
+        ],
+        [InlineKeyboardButton("🔐 Extract With Password", callback_data=f"act:pwd:{token}")],
+        [InlineKeyboardButton("❌ Cancel", callback_data=f"act:cancel:{token}")],
+    ])
+
 
 def settings_menu():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Upload Type", callback_data="set:upload_type")],
-        [InlineKeyboardButton("Caption", callback_data="set:caption")],
-        [InlineKeyboardButton("Thumbnail", callback_data="set:thumbnail")],
-        [InlineKeyboardButton("Filename Prefix", callback_data="set:prefix")],
-        [InlineKeyboardButton("Filename Suffix", callback_data="set:suffix")],
-        [InlineKeyboardButton("Replace Filename", callback_data="set:fname_rep")],
-        [InlineKeyboardButton("Replace Caption", callback_data="set:cap_rep")],
+        [InlineKeyboardButton("Upload Type (Document/Media)", callback_data="set:upload_type")],
+        [InlineKeyboardButton("« Close Settings", callback_data="set:close")],
     ])
+
 
 def upload_type_kb():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Document", callback_data="set:ut:document"),
-         InlineKeyboardButton("Media", callback_data="set:ut:media")],
+        [
+            InlineKeyboardButton("📄 Document", callback_data="set:ut:document"),
+            InlineKeyboardButton("🖼️ Media", callback_data="set:ut:media"),
+        ],
         [InlineKeyboardButton("« Back", callback_data="set:back")],
     ])
 
-def back_kb():
-    return InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="set:back")]])
+
+# --------------------------------------------------------------------------- #
+# BOT CLIENT & STATE
+# --------------------------------------------------------------------------- #
+
+app = Client(
+    "unzip_bot",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    bot_token=BOT_TOKEN,
+    workdir=str(Path(DATABASE_PATH).parent),
+)
+
+sem = asyncio.Semaphore(MAX_CONCURRENT_TASKS)
+# Pending received archives waiting for user button click: token -> dict
+pending_archives: dict[str, dict] = {}
+# Active user operations for cancellation: user_id -> str (token)
+active_tasks: dict[int, str] = {}
+
+
+def is_admin(_, __, message: Message) -> bool:
+    return bool(message.from_user and message.from_user.id in ADMINS)
+
+
+admin_filter = filters.create(is_admin)
+
 
 # --------------------------------------------------------------------------- #
 # UPLOADER
 # --------------------------------------------------------------------------- #
 
-async def upload_one(client, chat_id, path: Path, caption="", upload_type="document"):
+async def upload_one(client: Client, chat_id: int, path: Path, caption="", upload_type="document"):
     for attempt in range(3):
         try:
             if upload_type == "media" and path.suffix.lower() in (
@@ -513,50 +612,145 @@ async def upload_one(client, chat_id, path: Path, caption="", upload_type="docum
                 raise
             await asyncio.sleep(2)
 
-async def upload_all(client, chat_id, files: list[Path], upload_type="document"):
+
+async def upload_all(client: Client, chat_id: int, files: list[Path], upload_type="document", cancel_token=""):
     total = len(files)
     for idx, f in enumerate(files, 1):
+        if active_tasks.get(chat_id) != cancel_token and cancel_token:
+            return "cancelled"
         cap = f"📄 {f.name}"
-        status = await client.send_message(chat_id, f"⬆️ Uploading {idx}/{total}: {f.name}")
+        status = await client.send_message(chat_id, f"⬆️ Uploading {idx}/{total}: `{f.name}`")
         try:
             await upload_one(client, chat_id, f, caption=cap, upload_type=upload_type)
             await status.delete()
         except Exception as e:
-            await status.edit_text(f"❌ Failed to upload {f.name}: {e}")
+            await status.edit_text(f"❌ Failed to upload `{f.name}`: {e}")
+    return "done"
+
 
 # --------------------------------------------------------------------------- #
-# BOT
+# CORE EXTRACTION PIPELINE
 # --------------------------------------------------------------------------- #
 
-app = Client("unzip_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
-sem = asyncio.Semaphore(MAX_CONCURRENT_TASKS)
+async def run_extraction(client: Client, message: Message, token: str, password: str | None = None):
+    item = pending_archives.get(token)
+    if not item:
+        return await message.reply_text("❌ This archive session expired. Please send the file again.")
 
-def is_admin(_, __, message):
-    return message.from_user and message.from_user.id in ADMINS
+    uid = message.from_user.id
+    fname = item["filename"]
+    archive_path: Path = item["path"]
+    ext_dir: Path = item["ext_dir"]
+    size = item["size"]
 
-admin_filter = filters.create(is_admin)
+    # Check limits/plan
+    plan = await get_user_plan(uid)
+    limits = get_limits(plan)
+    cnt = await today_count(uid)
+    if cnt >= limits["daily"]:
+        return await message.reply_text(
+            f"🚫 Daily limit reached ({cnt}/{limits['daily']}). Upgrade with /premium."
+        )
+    if size > limits["max_gb"] * (1024 ** 3):
+        return await message.reply_text(
+            f"❌ Archive too large ({naturalsize(size)}). Max for your plan: {limits['max_gb']} GB."
+        )
+    if not check_disk_space(EXTRACT_DIR, size * 2 + 100 * 1024 * 1024):
+        return await message.reply_text("❌ Insufficient server disk space.")
+
+    # Check if archive is likely password protected when no password given
+    if password is None:
+        is_pwd_needed = False
+        try:
+            if fname.lower().endswith(".zip"):
+                with zipfile.ZipFile(archive_path) as zf:
+                    is_pwd_needed = any(i.flag_bits & 0x1 for i in zf.infolist())
+        except Exception:
+            pass
+        if is_pwd_needed:
+            item["waiting_password"] = True
+            return await message.reply_text(
+                "🔐 **Password Required!**\nSend the password as your next message (or /cancel):",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+
+    status = await message.reply_text(f"📦 Extracting `{fname}`...")
+    active_tasks[uid] = token
+
+    async with sem:
+        try:
+            files = await asyncio.to_thread(extract_archive, archive_path, ext_dir, password)
+            if not files:
+                await status.edit_text("❌ Archive is empty.")
+                await log_download(uid, fname, size, "failed")
+                return
+
+            if len(files) > MAX_OUTPUT_FILES:
+                files = files[:MAX_OUTPUT_FILES]
+                await message.reply_text(
+                    f"⚠️ Archive has more than {MAX_OUTPUT_FILES} files; uploading first {MAX_OUTPUT_FILES}."
+                )
+
+            settings = await get_user_settings(uid)
+            utype = settings.get("upload_type", "document")
+
+            await status.edit_text(f"📤 Uploading {len(files)} file(s)...")
+            res = await upload_all(client, uid, files, upload_type=utype, cancel_token=token)
+
+            if res == "cancelled":
+                await status.edit_text("🚫 Upload cancelled by user.")
+                await log_download(uid, fname, size, "failed")
+            else:
+                await status.edit_text(f"✅ Extracted and sent {len(files)} file(s)!")
+                await log_download(uid, fname, size, "success")
+        except ExtractError as e:
+            await status.edit_text(f"❌ {e}")
+            await log_download(uid, fname, size, "failed")
+        except Exception as e:
+            log.exception("Extraction error")
+            await status.edit_text(f"❌ Error: {e}")
+            await log_download(uid, fname, size, "failed")
+        finally:
+            active_tasks.pop(uid, None)
+            # Clean extracted files, keep archive until retention cleanup
+            shutil.rmtree(ext_dir, ignore_errors=True)
+            pending_archives.pop(token, None)
+
+
+# --------------------------------------------------------------------------- #
+# COMMAND HANDLERS
+# --------------------------------------------------------------------------- #
 
 @app.on_message(filters.command("start"))
-async def cmd_start(client, message):
+async def cmd_start(client: Client, message: Message):
     await ensure_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
     await message.reply_text(
         "**🗜️ Advanced File Unzip Bot**\n\n"
-        "Send me an archive (.zip, .rar, .7z, .tar.*, .gz, .bz2, .xz) or reply to a file with `/unzip`.\n"
-        "Use /help for commands.",
+        "Send me an archive (.zip, .rar, .7z, .tar.*, .gz, .bz2, .xz) and choose an extraction option.\n"
+        "You can also reply to an archive with `/unzip`.\n\n"
+        "Use /help for all commands.",
         parse_mode=ParseMode.MARKDOWN,
     )
 
+
 @app.on_message(filters.command("help"))
-async def cmd_help(client, message):
+async def cmd_help(client: Client, message: Message):
     await message.reply_text(
         "**Commands**\n"
-        "/start — Start\n/help — Help\n/unzip — Reply to archive\n"
-        "/settings — Settings\n/myplan — Your plan\n"
-        "/premium — Upgrade info\n/redeem CODE — Redeem code\n/cancel — Cancel"
+        "• `/start` — Start bot\n"
+        "• `/help` — Show help\n"
+        "• `/unzip` — Reply to an archive file to extract\n"
+        "• `/settings` — Personal upload settings\n"
+        "• `/myplan` — Check your daily quota & plan\n"
+        "• `/premium` — Upgrade to Premium\n"
+        "• `/redeem CODE` — Redeem a premium code\n"
+        "• `/cancel` — Cancel current extraction/password prompt",
+        parse_mode=ParseMode.MARKDOWN,
     )
 
+
 @app.on_message(filters.command("myplan"))
-async def cmd_myplan(client, message):
+async def cmd_myplan(client: Client, message: Message):
     await ensure_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
     plan = await get_user_plan(message.from_user.id)
     count = await today_count(message.from_user.id)
@@ -564,20 +758,26 @@ async def cmd_myplan(client, message):
     await message.reply_text(
         f"**Plan:** {format_plan(plan)}\n"
         f"**Today's extractions:** {count}/{limits['daily']}\n"
-        f"**Max archive:** {limits['max_gb']} GB"
+        f"**Max archive size:** {limits['max_gb']} GB"
     )
+
 
 @app.on_message(filters.command("premium"))
-async def cmd_premium(client, message):
+async def cmd_premium(client: Client, message: Message):
     await message.reply_text(
-        f"**Upgrade to Premium**\n\n"
-        f"UPI: `{UPI_ID}`\n"
-        f"Contact: {ADMIN_CONTACT}\n\n"
-        f"After payment, get a redeem code from admin and use `/redeem CODE`."
+        f"**⭐ Upgrade to Premium**\n\n"
+        f"💳 **UPI ID:** `{UPI_ID}`\n"
+        f"👤 **Admin Contact:** {ADMIN_CONTACT}\n\n"
+        f"**Plans:**\n"
+        f"• Premium: {PREMIUM_DAILY_LIMIT} extractions/day (max 2 GB)\n"
+        f"• Ultra Premium: {ULTRA_DAILY_LIMIT} extractions/day (max 2 GB)\n\n"
+        f"After payment, get a redeem code from admin and run:\n`/redeem YOUR_CODE`",
+        parse_mode=ParseMode.MARKDOWN,
     )
 
+
 @app.on_message(filters.command("redeem"))
-async def cmd_redeem(client, message):
+async def cmd_redeem(client: Client, message: Message):
     args = message.text.split(maxsplit=1)
     if len(args) < 2:
         return await message.reply_text("Usage: `/redeem CODE`")
@@ -587,9 +787,9 @@ async def cmd_redeem(client, message):
         cur = await db.execute("SELECT * FROM redeem_codes WHERE code=?", (code,))
         row = await cur.fetchone()
         if not row:
-            return await message.reply_text("❌ Invalid code")
+            return await message.reply_text("❌ Invalid redeem code.")
         if row["used_by"]:
-            return await message.reply_text("❌ Code already used")
+            return await message.reply_text("❌ This code has already been used.")
         expires = datetime.now(timezone.utc) + timedelta(days=row["days"])
         await db.execute(
             "UPDATE redeem_codes SET used_by=?, used_at=CURRENT_TIMESTAMP WHERE code=?",
@@ -601,17 +801,186 @@ async def cmd_redeem(client, message):
             (message.from_user.id, row["plan"], expires.isoformat()),
         )
         await db.commit()
-        await message.reply_text(f"✅ Activated {format_plan(row['plan'])} for {row['days']} days!")
+        await message.reply_text(
+            f"✅ Activated **{format_plan(row['plan'])}** for **{row['days']} days**!",
+            parse_mode=ParseMode.MARKDOWN,
+        )
     finally:
         await db.close()
 
+
 @app.on_message(filters.command("settings"))
-async def cmd_settings(client, message):
+async def cmd_settings(client: Client, message: Message):
     await ensure_user(message.from_user.id, message.from_user.username, message.from_user.first_name)
-    await message.reply_text("**⚙️ Settings**", reply_markup=settings_menu())
+    settings = await get_user_settings(message.from_user.id)
+    await message.reply_text(
+        f"**⚙️ Settings**\nCurrent Upload Mode: `{settings.get('upload_type', 'document')}`",
+        reply_markup=settings_menu(),
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
+@app.on_message(filters.command("cancel"))
+async def cmd_cancel(client: Client, message: Message):
+    uid = message.from_user.id
+    # Cancel waiting password
+    for tok, item in list(pending_archives.items()):
+        if item["user_id"] == uid:
+            if item.get("waiting_password"):
+                item["waiting_password"] = False
+                pending_archives.pop(tok, None)
+                shutil.rmtree(item["work_dir"], ignore_errors=True)
+                return await message.reply_text("🚫 Password entry cancelled.")
+    # Cancel active extraction
+    if uid in active_tasks:
+        active_tasks.pop(uid, None)
+        return await message.reply_text("🚫 Cancellation requested. Stopping task...")
+    await message.reply_text("ℹ️ No active operation to cancel.")
+
+
+# --------------------------------------------------------------------------- #
+# ARCHIVE RECEIVE (Screenshot UI: Extract All / Browse / Password / Cancel)
+# --------------------------------------------------------------------------- #
+
+@app.on_message(filters.document)
+async def on_document(client: Client, message: Message):
+    uid = message.from_user.id
+    if await is_banned(uid):
+        return await message.reply_text("🚫 You are banned.")
+    await ensure_user(uid, message.from_user.username, message.from_user.first_name)
+
+    fname = message.document.file_name or "archive.zip"
+    if not is_archive(fname):
+        return await message.reply_text("❌ Unsupported file type.")
+
+    # If user is waiting to send password for a previously received archive
+    for tok, item in list(pending_archives.items()):
+        if item["user_id"] == uid and item.get("waiting_password"):
+            item["waiting_password"] = False
+            # Treat this text/doc message? Actually password comes as text; ignore doc here.
+
+    size = message.document.file_size or 0
+    plan = await get_user_plan(uid)
+    limits = get_limits(plan)
+    if size > limits["max_gb"] * (1024 ** 3):
+        return await message.reply_text(
+            f"❌ Archive too large ({naturalsize(size)}). Your plan max: {limits['max_gb']} GB."
+        )
+    if not check_disk_space(DOWNLOAD_DIR, size + 100 * 1024 * 1024):
+        return await message.reply_text("❌ Insufficient server disk space.")
+
+    token = secrets.token_hex(6)
+    work_dir = DOWNLOAD_DIR / f"{uid}_{token}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = work_dir / fname
+    ext_dir = EXTRACT_DIR / f"{uid}_{token}"
+
+    dl_msg = await message.reply_text(f"⬇️ Downloading `{fname}` ({naturalsize(size)})...")
+    try:
+        await client.download_media(message, file_name=str(archive_path))
+    except Exception as e:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return await dl_msg.edit_text(f"❌ Download failed: {e}")
+
+    pending_archives[token] = {
+        "user_id": uid,
+        "filename": fname,
+        "path": archive_path,
+        "work_dir": work_dir,
+        "ext_dir": ext_dir,
+        "size": size,
+        "waiting_password": False,
+    }
+
+    await dl_msg.edit_text(
+        f"📦 **Archive Received:** `{fname}`\n"
+        f"📊 **Size:** {naturalsize(size)}\n\n"
+        f"Choose an extraction option below:",
+        reply_markup=archive_options_kb(token),
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
+@app.on_message(filters.command("unzip") & filters.reply)
+async def cmd_unzip(client: Client, message: Message):
+    replied = message.reply_to_message
+    if not replied or not replied.document:
+        return await message.reply_text("Reply to an archive file with `/unzip`.")
+    await on_document(client, replied)
+
+
+# --------------------------------------------------------------------------- #
+# TEXT PASSWORD HANDLER
+# --------------------------------------------------------------------------- #
+
+@app.on_message(filters.text & ~filters.command([
+    "start", "help", "unzip", "settings", "myplan", "premium", "redeem", "cancel",
+    "admin", "stats", "generate", "addpremium", "removepremium", "ban", "unban", "broadcast",
+]))
+async def on_text(client: Client, message: Message):
+    uid = message.from_user.id
+    for tok, item in list(pending_archives.items()):
+        if item["user_id"] == uid and item.get("waiting_password"):
+            item["waiting_password"] = False
+            password = message.text.strip()
+            return await run_extraction(client, message, tok, password=password)
+
+
+# --------------------------------------------------------------------------- #
+# CALLBACK HANDLERS (Buttons)
+# --------------------------------------------------------------------------- #
+
+@app.on_callback_query(filters.regex(r"^act:"))
+async def cb_archive_action(client: Client, cb: CallbackQuery):
+    data = cb.data.split(":")
+    action, token = data[1], data[2]
+    item = pending_archives.get(token)
+    if not item or item["user_id"] != cb.from_user.id:
+        return await cb.answer("Expired session. Send the file again.", show_alert=True)
+
+    if action == "cancel":
+        pending_archives.pop(token, None)
+        shutil.rmtree(item["work_dir"], ignore_errors=True)
+        shutil.rmtree(item["ext_dir"], ignore_errors=True)
+        await cb.message.edit_text("❌ Extraction cancelled.")
+        return await cb.answer()
+
+    if action == "pwd":
+        item["waiting_password"] = True
+        await cb.message.reply_text("🔐 Send the password as your next message (or /cancel):")
+        return await cb.answer()
+
+    if action == "all":
+        await cb.message.edit_text("🚀 Starting extraction...")
+        await cb.answer()
+        return await run_extraction(client, cb.message, token)
+
+    if action == "browse":
+        # Extract then show file list
+        await cb.answer("Extracting file list...")
+        await cb.message.edit_text("📁 Extracting to browse files...")
+        async with sem:
+            try:
+                files = await asyncio.to_thread(extract_archive, item["path"], item["ext_dir"], None)
+                if not files:
+                    return await cb.message.edit_text("❌ Archive is empty.")
+                lines = [f"`{p.relative_to(item['ext_dir'])}` ({naturalsize(p.stat().st_size)})" for p in files[:40]]
+                more = f"\n...and {len(files)-40} more files" if len(files) > 40 else ""
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🚀 Extract All Now", callback_data=f"act:all:{token}")],
+                    [InlineKeyboardButton("❌ Cancel", callback_data=f"act:cancel:{token}")],
+                ])
+                await cb.message.edit_text(
+                    f"📁 **Files in archive ({len(files)}):**\n" + "\n".join(lines) + more,
+                    reply_markup=kb,
+                    parse_mode=ParseMode.MARKDOWN,
+                )
+            except ExtractError as e:
+                await cb.message.edit_text(f"❌ {e}")
+
 
 @app.on_callback_query(filters.regex(r"^set:"))
-async def cb_settings(client, cb):
+async def cb_settings(client: Client, cb: CallbackQuery):
     data = cb.data
     uid = cb.from_user.id
     if data == "set:upload_type":
@@ -624,26 +993,39 @@ async def cb_settings(client, cb):
             await db.commit()
         finally:
             await db.close()
-        await cb.answer(f"Set to {t}")
+        await cb.answer(f"Upload mode set to {t}", show_alert=False)
+        await cb.message.edit_text(f"✅ Upload mode set to `{t}`.", parse_mode=ParseMode.MARKDOWN)
     elif data == "set:back":
-        await cb.message.edit_text("**⚙️ Settings**", reply_markup=settings_menu())
-    else:
-        await cb.answer("This option is managed via admin/next update", show_alert=False)
+        settings = await get_user_settings(uid)
+        await cb.message.edit_text(
+            f"**⚙️ Settings**\nCurrent Upload Mode: `{settings.get('upload_type', 'document')}`",
+            reply_markup=settings_menu(),
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    elif data == "set:close":
+        await cb.message.delete()
 
-@app.on_message(filters.command("cancel"))
-async def cmd_cancel(client, message):
-    await message.reply_text("🚫 Cancellation requested.")
+
+# --------------------------------------------------------------------------- #
+# ADMIN PANEL
+# --------------------------------------------------------------------------- #
 
 @app.on_message(filters.command("admin") & admin_filter)
-async def cmd_admin(client, message):
+async def cmd_admin(client: Client, message: Message):
     await message.reply_text(
-        "**Admin commands**\n"
-        "/stats\n/generate PLAN DAYS\n/addpremium USER_ID DAYS\n/removepremium USER_ID\n"
-        "/ban USER_ID\n/unban USER_ID\n/broadcast TEXT"
+        "**🛠️ Admin Commands**\n"
+        "• `/stats` — Bot & system statistics\n"
+        "• `/generate <plan> <days>` — Create redeem code (plan: premium / ultra)\n"
+        "• `/addpremium <user_id> <days>` — Grant premium\n"
+        "• `/removepremium <user_id>` — Revoke premium\n"
+        "• `/ban <user_id>` / `/unban <user_id>`\n"
+        "• `/broadcast <text>` — Send to all users",
+        parse_mode=ParseMode.MARKDOWN,
     )
 
+
 @app.on_message(filters.command("stats") & admin_filter)
-async def cmd_stats(client, message):
+async def cmd_stats(client: Client, message: Message):
     db = await get_conn()
     try:
         cur = await db.execute("SELECT COUNT(*) c FROM users")
@@ -659,19 +1041,22 @@ async def cmd_stats(client, message):
     mem = psutil.virtual_memory()
     disk = shutil.disk_usage(Path(DATABASE_PATH).parent)
     await message.reply_text(
-        f"**📊 Stats**\nUsers: {total}\nPremium: {prem}\n"
-        f"OK: {ok} | Failed: {fail}\n"
-        f"CPU: {psutil.cpu_percent()}%\n"
-        f"RAM: {mem.used/1e9:.2f}/{mem.total/1e9:.2f} GB\n"
-        f"Disk: {disk.used/1e9:.2f}/{disk.total/1e9:.2f} GB"
+        f"**📊 Bot Statistics**\n"
+        f"👥 Users: {total}\n⭐ Premium: {prem}\n"
+        f"✅ Extractions OK: {ok} | ❌ Failed: {fail}\n"
+        f"🖥️ CPU: {psutil.cpu_percent()}%\n"
+        f"🧠 RAM: {mem.used/1e9:.2f}/{mem.total/1e9:.2f} GB\n"
+        f"💾 Disk: {disk.used/1e9:.2f}/{disk.total/1e9:.2f} GB",
+        parse_mode=ParseMode.MARKDOWN,
     )
 
+
 @app.on_message(filters.command("generate") & admin_filter)
-async def cmd_generate(client, message):
+async def cmd_generate(client: Client, message: Message):
     parts = message.text.split()
     if len(parts) < 3:
-        return await message.reply_text("Usage: `/generate <plan> <days>`")
-    plan, days = parts[1], int(parts[2])
+        return await message.reply_text("Usage: `/generate <premium|ultra> <days>`")
+    plan, days = parts[1].lower(), int(parts[2])
     code = secrets.token_urlsafe(8).upper()
     db = await get_conn()
     try:
@@ -679,10 +1064,11 @@ async def cmd_generate(client, message):
         await db.commit()
     finally:
         await db.close()
-    await message.reply_text(f"✅ Code: `{code}` ({plan}, {days}d)")
+    await message.reply_text(f"✅ Redeem Code: `{code}`\nPlan: {plan} | Days: {days}", parse_mode=ParseMode.MARKDOWN)
+
 
 @app.on_message(filters.command("addpremium") & admin_filter)
-async def cmd_addpremium(client, message):
+async def cmd_addpremium(client: Client, message: Message):
     parts = message.text.split()
     if len(parts) < 3:
         return await message.reply_text("Usage: `/addpremium <user_id> <days>`")
@@ -698,10 +1084,11 @@ async def cmd_addpremium(client, message):
         await db.commit()
     finally:
         await db.close()
-    await message.reply_text(f"✅ Premium added to {uid} for {days} days")
+    await message.reply_text(f"✅ Premium added to `{uid}` for {days} days.")
+
 
 @app.on_message(filters.command("removepremium") & admin_filter)
-async def cmd_removepremium(client, message):
+async def cmd_removepremium(client: Client, message: Message):
     parts = message.text.split()
     if len(parts) < 2:
         return
@@ -712,10 +1099,11 @@ async def cmd_removepremium(client, message):
         await db.commit()
     finally:
         await db.close()
-    await message.reply_text(f"✅ Removed premium from {uid}")
+    await message.reply_text(f"✅ Removed premium from `{uid}`.")
+
 
 @app.on_message(filters.command("ban") & admin_filter)
-async def cmd_ban(client, message):
+async def cmd_ban(client: Client, message: Message):
     parts = message.text.split()
     if len(parts) < 2:
         return
@@ -726,10 +1114,11 @@ async def cmd_ban(client, message):
         await db.commit()
     finally:
         await db.close()
-    await message.reply_text(f"✅ Banned {uid}")
+    await message.reply_text(f"✅ Banned `{uid}`.")
+
 
 @app.on_message(filters.command("unban") & admin_filter)
-async def cmd_unban(client, message):
+async def cmd_unban(client: Client, message: Message):
     parts = message.text.split()
     if len(parts) < 2:
         return
@@ -740,10 +1129,11 @@ async def cmd_unban(client, message):
         await db.commit()
     finally:
         await db.close()
-    await message.reply_text(f"✅ Unbanned {uid}")
+    await message.reply_text(f"✅ Unbanned `{uid}`.")
+
 
 @app.on_message(filters.command("broadcast") & admin_filter)
-async def cmd_broadcast(client, message):
+async def cmd_broadcast(client: Client, message: Message):
     text = message.text.split(maxsplit=1)
     if len(text) < 2:
         return await message.reply_text("Usage: `/broadcast TEXT`")
@@ -762,84 +1152,34 @@ async def cmd_broadcast(client, message):
             await asyncio.sleep(0.05)
         except Exception:
             pass
-    await message.reply_text(f"✅ Broadcast sent to {sent}/{len(rows)} users")
+    await message.reply_text(f"✅ Broadcast sent to {sent}/{len(rows)} users.")
 
-async def process_archive(client, message, doc_msg):
-    uid = message.from_user.id
-    if await is_banned(uid):
-        return await message.reply_text("🚫 You are banned.")
-    await ensure_user(uid, message.from_user.username, message.from_user.first_name)
 
-    fname = doc_msg.document.file_name or "archive.zip"
-    if not is_archive(fname):
-        return await message.reply_text("❌ Unsupported file type.")
+# --------------------------------------------------------------------------- #
+# DUMMY HTTP HEALTH SERVER (Fixes Render "No open ports detected")
+# --------------------------------------------------------------------------- #
 
-    plan = await get_user_plan(uid)
-    limits = get_limits(plan)
-    cnt = await today_count(uid)
-    if cnt >= limits["daily"]:
-        return await message.reply_text(f"🚫 Daily limit reached ({cnt}/{limits['daily']}). Upgrade with /premium.")
+async def start_dummy_http():
+    async def health(request):
+        return web.Response(text="Bot is running")
 
-    size = doc_msg.document.file_size
-    if size > limits["max_gb"] * (1024 ** 3):
-        return await message.reply_text(f"❌ Archive too large ({naturalsize(size)}). Max for your plan: {limits['max_gb']} GB.")
-    if not check_disk_space(DOWNLOAD_DIR, size * 2 + 100 * 1024 * 1024):
-        return await message.reply_text("❌ Insufficient server disk space.")
+    web_app = web.Application()
+    web_app.router.add_get("/", health)
+    web_app.router.add_get("/health", health)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    port = int(os.getenv("PORT", "8080"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    log.info(f"✅ Dummy HTTP health server started on port {port}")
 
-    work = DOWNLOAD_DIR / f"{uid}_{int(time.time())}"
-    work.mkdir(parents=True, exist_ok=True)
-    archive_path = work / fname
-    ext_dir = EXTRACT_DIR / f"{uid}_{int(time.time())}"
-
-    status = await message.reply_text(f"⬇️ Downloading {fname}...")
-    async with sem:
-        try:
-            await client.download_media(doc_msg, file_name=str(archive_path))
-            await status.edit_text(f"📦 Extracting {fname}...")
-            files = await asyncio.to_thread(extract_archive, archive_path, ext_dir)
-            if not files:
-                await status.edit_text("❌ Archive is empty.")
-                await log_download(uid, fname, size, "failed")
-                return
-            await status.edit_text(f"📤 Uploading {len(files)} file(s)...")
-            db = await get_conn()
-            try:
-                cur = await db.execute("SELECT upload_type FROM user_settings WHERE user_id=?", (uid,))
-                s = await cur.fetchone()
-            finally:
-                await db.close()
-            utype = s["upload_type"] if s else "document"
-            await upload_all(client, uid, files, upload_type=utype)
-            await status.edit_text(f"✅ Extracted and sent {len(files)} file(s)!")
-            await log_download(uid, fname, size, "success")
-        except ExtractError as e:
-            await status.edit_text(f"❌ {e}")
-            await log_download(uid, fname, size, "failed")
-        except Exception as e:
-            log.exception("Extraction error")
-            await status.edit_text(f"❌ Error: {e}")
-            await log_download(uid, fname, size, "failed")
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-            shutil.rmtree(ext_dir, ignore_errors=True)
-
-@app.on_message(filters.document)
-async def on_doc(client, message):
-    if is_archive(message.document.file_name or ""):
-        await process_archive(client, message, message)
-
-@app.on_message(filters.command("unzip") & filters.reply)
-async def cmd_unzip(client, message):
-    replied = message.reply_to_message
-    if not replied or not replied.document:
-        return await message.reply_text("Reply to an archive file with `/unzip`.")
-    await process_archive(client, message, replied)
 
 async def periodic_cleanup():
     while True:
         await asyncio.sleep(3600)
         cleanup_old_files()
         log.info("Periodic cleanup done")
+
 
 async def main():
     ensure_dirs()
@@ -850,9 +1190,11 @@ async def main():
     await app.start()
     me = await app.get_me()
     log.info(f"Logged in as @{me.username}")
+    await start_dummy_http()
     asyncio.create_task(periodic_cleanup())
     await idle()
     await app.stop()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
