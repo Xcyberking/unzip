@@ -1,0 +1,10 @@
+pyrofork==2.3.50
+aiosqlite==0.20.0
+aiofiles==24.1.0
+python-dotenv==1.0.1
+psutil==5.9.8
+py7zr==0.21.0
+rarfile==4.2
+qrcode[pil]==7.4.2
+Pillow==10.3.0
+humanize==4.9.0
